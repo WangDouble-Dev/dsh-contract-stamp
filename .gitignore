@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build output and install packages
+lib/
+*.tgz
+
+# Test output and local test profiles
+test-results/
+playwright-report/
+coverage/
+
+# Local caches and logs
+.cache/
+.npm/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local environment configuration
+.env
+.env.*
+!.env.example
+
+# Operating system files
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
