@@ -10,8 +10,8 @@ await copyFile('src/style.css', 'lib/assets/style.css');
 await copyFile('node_modules/pdfjs-dist/build/pdf.worker.min.mjs', 'lib/assets/pdf.worker.mjs');
 for (const folder of ['cmaps', 'standard_fonts', 'wasm']) await cp(`node_modules/pdfjs-dist/${folder}`, `lib/assets/${folder}`, { recursive: true });
 await mkdir('lib/licenses', { recursive: true });
-for (const [pkg, license] of [['pdfjs-dist', 'LICENSE'], ['pdf-lib', 'LICENSE.md']]) {
-  await copyFile(`node_modules/${pkg}/${license}`, `lib/licenses/${pkg}.txt`);
+for (const [pkg, license] of [['pdfjs-dist', 'LICENSE'], ['pdf-lib', 'LICENSE.md'], ['jszip', 'LICENSE.markdown'], ['@xmldom/xmldom', 'LICENSE'], ['ssf', 'LICENSE'], ['frac', 'LICENSE']]) {
+  await copyFile(`node_modules/${pkg}/${license}`, `lib/licenses/${pkg.replaceAll('/', '-')}.txt`);
 }
 await writeFile('lib/licenses/NOTICE.txt', 'PDF.js © Mozilla Foundation, Apache-2.0. pdf-lib © Andrew Dillon, MIT.\n字体与 WASM 第三方许可随 standard_fonts 和 wasm 目录附带。\n');
 console.log('已构建 Host、Client 和本地盖章工作台。');

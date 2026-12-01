@@ -2,11 +2,13 @@ import * as pdfjs from 'pdfjs-dist/build/pdf.mjs';
 import { PDFDocument } from 'pdf-lib';
 import { clamp, pageTargets, seamGroup, regularRect, seamRect } from './geometry.mjs';
 import { exportPdf } from './pdf-export.mjs';
+import { loadXlsx, stampXlsx, worksheetView, worksheetMarker, cellAddress } from './xlsx.mjs';
+import { drawWorksheet } from './xlsx-preview.mjs';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('./pdf.worker.mjs', location.href).href;
 const $ = (selector) => document.querySelector(selector);
 const state = { doc: null, page: 0, mode: 'upload', seal: null, uploadedSeal: null, position: null,
-  loading: false, loadingSeal: false, rendering: false, previewError: false, exporting: false, generation: 0, sealGeneration: 0, renderGeneration: 0, task: null, renderTask: null, urls: new Set(), slices: new Map() };
+  loading: false, loadingSeal: false, rendering: false, previewError: false, excelDraft: false, exporting: false, generation: 0, sealGeneration: 0, renderGeneration: 0, task: null, renderTask: null, urls: new Set(), slices: new Map() };
 const MAX_FILE = 50 * 1024 * 1024, MAX_TOTAL = 100 * 1024 * 1024, MAX_PIXELS = 40_000_000;
 const report = (message, error = false) => { $('#status').textContent = message; $('#status').classList.toggle('error', error); };
 const imageType = (file) => /\.(png|jpe?g|webp)$/i.test(file.name) || ['image/png', 'image/jpeg', 'image/webp'].includes(file.type);
@@ -14,12 +16,13 @@ const canvas = (width, height) => { const c = document.createElement('canvas'); 
 
 function options() {
   const size = Number($('#stamp-size').value), seamSize = Number($('#seam-size').value), span = Number($('#seam-span').value);
-  const regular = $('#regular-enabled').checked, seam = $('#seam-enabled').checked && state.doc?.pages.length > 1;
+  const excel = state.doc?.kind === 'excel';
+  const regular = $('#regular-enabled').checked, seam = !excel && $('#seam-enabled').checked && state.doc?.pages.length > 1;
   if (regular && (!Number.isFinite(size) || size < 12 || size > 4000)) throw new Error('印章宽度应为 12–4000。');
   if (seam && (!Number.isFinite(seamSize) || seamSize < 12 || seamSize > 4000)) throw new Error('骑缝章宽度应为 12–4000。');
   if (seam && (!Number.isInteger(span) || span < 0 || span === 1 || span > 500)) throw new Error('每组页数填写 0 或 2–500 的整数。');
   if (!regular && !seam) throw new Error('请启用普通盖章或骑缝章。');
-  const result = { regular, seam, size, seamSize, span, range: $('#page-range').value, custom: $('#custom-pages').value,
+  const result = { regular, seam, size, seamSize, span, range: excel ? 'all' : $('#page-range').value, custom: $('#custom-pages').value,
     preset: $('#stamp-position').value, position: state.position, side: $('#seam-side').value,
     alignment: $('#seam-position').value, opacity: Number($('#opacity').value) / 100 };
   if (regular && state.doc) pageTargets(result.range, result.custom, state.doc.pages.length);
@@ -27,9 +30,16 @@ function options() {
 }
 
 function ready() {
+  const excel = state.doc?.kind === 'excel';
   $('#controls').disabled = state.loading || state.exporting;
   $('#clear').disabled = state.exporting;
-  $('#seam-enabled').disabled = !state.doc || state.doc.pages.length < 2;
+  $('#seam-enabled').disabled = !state.doc || excel || state.doc.pages.length < 2;
+  $('#excel-options').hidden = !excel;
+  $('#pdf-page-options').hidden = excel;
+  $('#stamp-position-label').hidden = excel;
+  $('#seam-hint').textContent = excel ? 'Excel 插入完整印章。骑缝章请先从 Excel 导出 PDF，再导入本工具。' : '至少需要 2 页合同。';
+  $('#export').firstChild.textContent = excel ? '导出盖章 Excel ' : '导出盖章文件 ';
+  $('#regular-hint').textContent = excel ? '在预览中拖动印章；方向键微调，Shift 加速。仅盖在选定工作表。' : '在预览中拖动印章；方向键微调，Shift 加速。位置应用到选定页。';
   $('#regular-options').hidden = !$('#regular-enabled').checked;
   $('#seam-options').hidden = !$('#seam-enabled').checked || $('#seam-enabled').disabled;
   $('#seam-hint').hidden = !$('#seam-options').hidden;
@@ -39,7 +49,7 @@ function ready() {
   $('#next').disabled = state.loading || !state.doc || state.page >= state.doc.pages.length - 1;
   let valid = true;
   try { options(); } catch { valid = false; }
-  $('#export').disabled = state.loading || state.loadingSeal || state.rendering || state.previewError || state.exporting || !state.doc || !state.seal || !valid;
+  $('#export').disabled = state.loading || state.loadingSeal || state.rendering || state.previewError || (excel && state.excelDraft) || state.exporting || !state.doc || !state.seal || !valid;
 }
 
 async function releaseDocument() {
@@ -57,6 +67,7 @@ function clearDocumentUI() {
   $('#file-info').textContent = '尚未导入合同'; $('#image-order').replaceChildren();
   $('#preview-title').textContent = '合同预览'; $('#page-indicator').textContent = '— / —';
   $('#page-size').textContent = ''; $('#group-info').textContent = '';
+  $('#excel-sheet').replaceChildren();
 }
 
 async function loadImage(file) {
@@ -74,16 +85,40 @@ async function loadImage(file) {
 async function loadDocuments(fileList) {
   const files = [...fileList]; if (!files.length || state.exporting) return;
   const token = ++state.generation;
+  state.excelDraft=false;
   state.loading = true; state.position = null; state.page = 0;
   clearDocumentUI(); ready(); report('正在读取合同…');
   await releaseDocument();
   try {
     if (files.some(f => f.size > MAX_FILE) || files.reduce((s, f) => s + f.size, 0) > MAX_TOTAL) throw new Error('单个文件最多 50 MB，一次导入最多 100 MB。');
     const isPdf = files.length === 1 && (/\.pdf$/i.test(files[0].name) || files[0].type === 'application/pdf');
-    if (!isPdf && !files.every(imageType)) throw new Error('请选择一个 PDF，或一组 PNG、JPG、WebP 图片；不能混合导入。');
+    const excel = files.length === 1 && /\.xlsx$/i.test(files[0].name);
+    if (files.some(file => /\.(xls|xlsm|xlsb)$/i.test(file.name))) throw new Error('Excel 盖章支持 .xlsx，请先在 Excel 中另存为 .xlsx 后导入。');
+    if (!isPdf && !excel && !files.every(imageType)) throw new Error('请选择一个 PDF、一个 .xlsx 工作簿，或一组图片；不能混合导入。');
     if (files.length > 100) throw new Error('一次最多导入 100 张图片。');
     let doc;
-    if (isPdf) {
+    if (excel) {
+      report('正在读取 Excel 工作簿…');
+      const workbook = await loadXlsx(new Uint8Array(await files[0].arrayBuffer()));
+      if (token !== state.generation) return;
+      let sheet, lastError;
+      for (let i=0;i<workbook.sheets.length;i++) {
+        try { sheet = await workbook.sheet(i); break; } catch (error) { lastError = error; }
+        if (token !== state.generation) return;
+      }
+      if (!sheet) throw lastError || new Error('工作簿中没有可盖章的工作表。');
+      if (token !== state.generation) return;
+      // A default cell may be hidden; choose the first visible row/column there.
+      const col=sheet.columns.locate(sheet.columns.at(Math.max(0,Math.min(sheet.maxCol-1,4)))).index;
+      const row=sheet.rows.locate(sheet.rows.at(Math.max(0,sheet.maxRow-1))).index;
+      const visibleAddress=cellAddress(col,row);
+      const view=worksheetView(sheet,visibleAddress);
+      state.position=view.anchor; $('#excel-cell').value=visibleAddress; $('#excel-x').value='0'; $('#excel-y').value='0';
+      workbook.sheets.forEach((item,index)=>{ const option=document.createElement('option');option.value=String(index);option.textContent=item.name;$('#excel-sheet').append(option); });
+      $('#excel-sheet').value=String(sheet.index);
+      $('#regular-enabled').checked=true; $('#seam-enabled').checked=false;
+      doc={kind:'excel',name:files[0].name,workbook,pages:[view]};
+    } else if (isPdf) {
       const bytes = new Uint8Array(await files[0].arrayBuffer());
       if (token !== state.generation) return;
       // Validate exportability before offering a preview that cannot be saved.
@@ -126,12 +161,12 @@ async function loadDocuments(fileList) {
     state.doc = doc;
     state.page = $('#page-range').value === 'last' ? doc.pages.length - 1 : 0;
     const singleImage = doc.kind === 'images' && doc.pages.length === 1;
-    document.querySelectorAll('.unit').forEach(el => el.textContent = singleImage ? 'px' : 'pt');
+    document.querySelectorAll('.unit').forEach(el => el.textContent = singleImage || doc.kind === 'excel' ? 'px' : 'pt');
     $('#stamp-size').value = singleImage ? Math.round(clamp(doc.pages[0].width * .2, 12, 4000)) : 120;
     if (doc.pages.length < 2) $('#seam-enabled').checked = false;
-    $('#file-info').textContent = `${files.length === 1 ? files[0].name : `${files.length} 张图片`} · ${doc.pages.length} 页`;
+    $('#file-info').textContent = `${files.length === 1 ? files[0].name : `${files.length} 张图片`} · ${doc.kind === 'excel' ? `${doc.workbook.sheets.length} 个可见工作表` : `${doc.pages.length} 页`}`;
     $('#preview-title').textContent = doc.name;
-    $('#preview-hint').textContent = singleImage ? '按原始像素尺寸导出 PNG。' : '拖动普通章调整位置；导出前可逐页核对。';
+    $('#preview-hint').textContent = doc.kind === 'excel' ? '工作表局部定位预览；以定位单元格为准。导出后请在 Excel 中核对。' : singleImage ? '按原始像素尺寸导出 PNG。' : '拖动普通章调整位置；导出前可逐页核对。';
     $('#empty').hidden = true; $('#page').hidden = false;
     renderOrder();
     await renderPage();
@@ -184,14 +219,15 @@ async function renderPage() {
       if (token !== state.renderGeneration) return;
       const task = page.render({ canvasContext: c.getContext('2d'), viewport: page.getViewport({ scale: backingScale }) });
       state.renderTask = task; await task.promise;
-    } else c.getContext('2d').drawImage(view.image, 0, 0, c.width, c.height);
+    } else if (doc.kind === 'excel') drawWorksheet(c, view);
+    else c.getContext('2d').drawImage(view.image, 0, 0, c.width, c.height);
     if (token !== state.renderGeneration) return;
     state.previewError = false;
     $('#page').hidden = false;
     c.id = 'page-canvas'; $('#page-canvas').replaceWith(c);
     $('#page').style.width = `${view.width * scale}px`; $('#page').style.height = `${view.height * scale}px`;
     $('#page-indicator').textContent = `${index + 1} / ${doc.pages.length}`;
-    $('#page-size').textContent = `${Math.round(view.width)} × ${Math.round(view.height)} ${doc.kind === 'images' && doc.pages.length === 1 ? 'px' : 'pt'}`;
+    $('#page-size').textContent = doc.kind === 'excel' ? `${view.sheet.name} · ${view.range} 局部预览` : `${Math.round(view.width)} × ${Math.round(view.height)} ${doc.kind === 'images' && doc.pages.length === 1 ? 'px' : 'pt'}`;
     updateOverlays(); ready();
   } catch (error) {
     if (token === state.renderGeneration && error.name !== 'RenderingCancelledException') {
@@ -261,7 +297,15 @@ function updateOverlays() {
     Object.assign(element.style, { left: `${rect.x / width * 100}%`, top: `${rect.y / height * 100}%`, width: `${rect.width / width * 100}%`, height: `${rect.height / height * 100}%`, opacity: opts.opacity });
   };
   if (opts.regular && pageTargets(opts.range, opts.custom, state.doc.pages.length).includes(state.page)) {
-    show($('#regular-overlay'), $('#seal-preview').src, regularRect(width, height, opts.size, state.position, opts.preset));
+    const rect=regularRect(width, height, opts.size, state.position, opts.preset);
+    show($('#regular-overlay'), $('#seal-preview').src, rect);
+    if(state.doc.kind==='excel' && !state.excelDraft) {
+      const marker=worksheetMarker(state.doc.pages[0],rect);
+      $('#excel-cell').value=cellAddress(marker.col,marker.row);
+      $('#excel-x').value=String(Math.round(marker.colOff/9525*100)/100);
+      $('#excel-y').value=String(Math.round(marker.rowOff/9525*100)/100);
+      $('#group-info').textContent=`印章锚点 ${cellAddress(marker.col,marker.row)}`;
+    }
   } else if (opts.regular) {
     $('#group-info').textContent = '当前页未选中普通盖章';
   }
@@ -279,7 +323,7 @@ function download(blob, name) {
 }
 
 async function exportDocument() {
-  if (state.exporting || state.loading || state.loadingSeal || state.rendering || state.previewError || !state.doc || !state.seal) return;
+  if (state.exporting || state.loading || state.loadingSeal || state.rendering || state.previewError || (state.doc?.kind==='excel'&&state.excelDraft) || !state.doc || !state.seal) return;
   let opts;
   try { opts = options(); } catch (error) { report(error.message, true); return; }
   state.exporting = true; ready(); report('正在生成盖章文件…');
@@ -287,7 +331,14 @@ async function exportDocument() {
     // Yield once so the busy state is visible before image/PDF encoding.
     await new Promise(resolve => requestAnimationFrame(resolve));
     const doc = state.doc, base = doc.name.replace(/\.[^.]+$/, '');
-    if (doc.kind === 'images' && doc.pages.length === 1) {
+    if (doc.kind === 'excel') {
+      const view=doc.pages[0],rect=regularRect(view.width,view.height,opts.size,opts.position,opts.preset);
+      const stamp=canvas(state.seal.width,state.seal.height),ctx=stamp.getContext('2d');
+      ctx.globalAlpha=opts.opacity;ctx.drawImage(state.seal,0,0);
+      const bytes=await stampXlsx(doc.workbook,view.sheet,worksheetMarker(view,rect),stamp.toDataURL('image/png'));
+      download(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),`${base}-已盖章.xlsx`);
+      stamp.width=stamp.height=0;
+    } else if (doc.kind === 'images' && doc.pages.length === 1) {
       const view = doc.pages[0], c = canvas(view.width, view.height), ctx = c.getContext('2d');
       ctx.drawImage(view.image, 0, 0); ctx.globalAlpha = opts.opacity;
       const rect = regularRect(view.width, view.height, opts.size, opts.position, opts.preset);
@@ -333,6 +384,27 @@ document.querySelectorAll('[data-mode]').forEach(button => button.addEventListen
 $('#prev').addEventListener('click', () => { if (state.page > 0) { state.page--; renderPage(); ready(); } });
 $('#next').addEventListener('click', () => { if (state.doc && state.page + 1 < state.doc.pages.length) { state.page++; renderPage(); ready(); } });
 $('#export').addEventListener('click', exportDocument);
+$('#excel-sheet').addEventListener('change',async()=>{
+  const doc=state.doc,token=state.generation;if(doc?.kind!=='excel')return;
+  const previous=doc.pages[0];state.loading=true;ready();
+  try {
+    const sheet=await doc.workbook.sheet(Number($('#excel-sheet').value));
+    if(token!==state.generation)return;
+    const address=cellAddress(sheet.columns.locate(0).index,sheet.rows.locate(0).index);
+    const view=worksheetView(sheet,address);doc.pages=[view];state.position=view.anchor;state.excelDraft=false;
+    $('#excel-cell').value=address;$('#excel-x').value='0';$('#excel-y').value='0';
+    await renderPage();report(`将印章插入「${sheet.name}」，其他工作表保持原样。`);
+  } catch(error) {if(token===state.generation){$('#excel-sheet').value=String(previous.sheet.index);report(error.message,true);}}
+  finally {if(token===state.generation){state.loading=false;ready();}}
+});
+$('#excel-locate').addEventListener('click',()=>{
+  if(state.doc?.kind!=='excel')return;
+  try {
+    const view=worksheetView(state.doc.pages[0].sheet,$('#excel-cell').value,Number($('#excel-x').value),Number($('#excel-y').value));
+    state.doc.pages=[view];state.position=view.anchor;state.excelDraft=false;renderPage();report('位置已更新，可拖动印章继续微调。');
+  } catch(error) {report(error.message,true);}
+});
+['excel-cell','excel-x','excel-y'].forEach(id=>$(`#${id}`).addEventListener('input',()=>{state.excelDraft=true;ready();report('点击「应用定位」后核对印章位置，再导出。');}));
 $('#clear').addEventListener('click', async () => {
   const token = ++state.generation; ++state.sealGeneration; state.loading = true; state.loadingSeal = false; ready();
   await releaseDocument(); if (token !== state.generation) return;
@@ -345,7 +417,7 @@ $('#clear').addEventListener('click', async () => {
 
 const overlay = $('#regular-overlay'); let drag = null;
 overlay.addEventListener('pointerdown', e => {
-  if (state.exporting || !state.doc) return;
+  if (state.exporting || !state.doc || (state.doc.kind==='excel'&&state.excelDraft)) return;
   e.preventDefault(); overlay.focus(); overlay.setPointerCapture(e.pointerId);
   const rect = overlay.getBoundingClientRect(); drag = { x: e.clientX - rect.left, y: e.clientY - rect.top };
 });
@@ -360,7 +432,7 @@ overlay.addEventListener('pointerup', e => { if (overlay.hasPointerCapture(e.poi
 overlay.addEventListener('lostpointercapture', () => { drag = null; });
 overlay.addEventListener('keydown', e => {
   const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-  if (!delta || !state.doc || state.exporting) return;
+  if (!delta || !state.doc || state.exporting || (state.doc.kind==='excel'&&state.excelDraft)) return;
   e.preventDefault(); const view = state.doc.pages[state.page], opts = options();
   const rect = regularRect(view.width, view.height, opts.size, state.position, opts.preset), step = e.shiftKey ? 10 : 1;
   state.position = { x: clamp(rect.x + delta[0] * step, 0, view.width - rect.width) / view.width, y: clamp(rect.y + delta[1] * step, 0, view.height - rect.height) / view.height };

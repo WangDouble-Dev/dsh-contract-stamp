@@ -6,6 +6,8 @@ import { chromium } from '@playwright/test';
 import { PDFDocument, degrees } from 'pdf-lib';
 import { createCanvas } from '@napi-rs/canvas';
 import { createHandler } from '../lib/index.js';
+import { excelFixture } from '../tests/xlsx-fixture.mjs';
+import JSZip from 'jszip';
 
 await mkdir('test-results/browser', { recursive: true });
 const pdf = await PDFDocument.create();
@@ -18,6 +20,7 @@ await writeFile('test-results/browser/input.pdf', await pdf.save());
 const c = createCanvas(600, 800), ctx = c.getContext('2d');
 ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 600, 800); ctx.fillStyle = '#253346'; ctx.font = '24px sans-serif'; ctx.fillText('SAMPLE IMAGE CONTRACT', 40, 65);
 await writeFile('test-results/browser/image.png', c.toBuffer('image/png'));
+await writeFile('test-results/browser/input.xlsx', await excelFixture());
 const server = createServer(createHandler());
 let browser;
 try {
@@ -66,6 +69,27 @@ try {
   await page.locator('#clear').click();
   await page.waitForFunction(() => document.querySelector('#empty').hidden === false);
   assert.ok(await page.locator('#export').isDisabled());
+  await page.locator('#document-file').setInputFiles('test-results/browser/input.xlsx');
+  await page.getByRole('tab', { name: '文字印章' }).click();
+  await page.waitForFunction(() => !document.querySelector('#export').disabled);
+  assert.ok(await page.locator('#excel-options').isVisible());
+  assert.ok(await page.locator('#seam-enabled').isDisabled());
+  await page.locator('#excel-cell').fill('D13'); await page.locator('#excel-x').fill('10'); await page.locator('#excel-y').fill('5');
+  assert.ok(await page.locator('#export').isDisabled());
+  await page.locator('#excel-locate').click();
+  await page.waitForFunction(() => !document.querySelector('#export').disabled);
+  const excelDownload=page.waitForEvent('download');await page.locator('#export').click();
+  const excelResult=await excelDownload;assert.match(excelResult.suggestedFilename(),/已盖章\.xlsx$/);
+  await excelResult.saveAs('test-results/browser/stamped.xlsx');
+  const workbook=await JSZip.loadAsync(await readFile('test-results/browser/stamped.xlsx'));
+  assert.ok(workbook.file('xl/media/stamp1.png'));
+  assert.match(await workbook.file('xl/drawings/stamp1.xml').async('string'),/<xdr:col>3<\/xdr:col>/);
+  await page.screenshot({path:'test-results/browser/excel-workbench.png',fullPage:true});
+  await page.locator('#excel-sheet').selectOption('1');
+  await page.waitForFunction(() => !document.querySelector('#controls').disabled);
+  assert.match(await page.locator('#page-size').textContent(),/附表/);
+  await page.locator('#clear').click();
+  await page.waitForFunction(() => document.querySelector('#empty').hidden === false);
   // A failed replacement must not leave a prior file available for export.
   await page.locator('#document-file').setInputFiles({ name: 'broken.pdf', mimeType: 'application/pdf', buffer: Buffer.from('not a PDF') });
   await page.waitForFunction(() => document.querySelector('#status').classList.contains('error'));
@@ -74,7 +98,7 @@ try {
   await page.screenshot({ path: 'test-results/browser/mobile.png', fullPage: true });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []); assert.deepEqual(network, []);
-  console.log('浏览器验收通过：PDF/PNG/图片组导出、拖动键盘定位、无效页码、清空、损坏文件、移动布局与无外网请求。');
+  console.log('浏览器验收通过：PDF/PNG/Excel/图片组导出、工作表与单元格定位、无效页码、清空、损坏文件、移动布局与无外网请求。');
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));
